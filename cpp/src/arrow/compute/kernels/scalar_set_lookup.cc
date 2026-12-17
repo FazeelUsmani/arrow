@@ -16,7 +16,11 @@
 // under the License.
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <mutex>
+#include <type_traits>
+#include <utility>
 
 #include "arrow/array/array_base.h"
 #include "arrow/array/array_binary.h"
@@ -33,6 +37,7 @@
 #include "arrow/util/bitmap_writer.h"
 #include "arrow/util/hashing.h"
 #include "arrow/util/logging_internal.h"
+#include "arrow/util/ubsan.h"
 #include "arrow/visit_data_inline.h"
 
 namespace arrow {
@@ -84,6 +89,42 @@ bool IsNaNScalar(const Scalar& value) {
       return false;
   }
 }
+
+/// The key a value is looked up by in the value set's hash table.
+///
+/// Floating point values are looked up by their bits, and values that compare equal
+/// but differ in bits (-0.0 and 0.0, NaNs) are given the same bits. Only bits are
+/// compared, as comparing values depends on the floating point environment: when it
+/// flushes subnormals to zero, `value == 0` holds for them too.
+template <typename T>
+auto LookupKey(T value) {
+  if constexpr (std::is_floating_point_v<T>) {
+    using Bits = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+    using ::arrow::util::SafeCopy;
+    const auto bits = SafeCopy<Bits>(value);
+    // Shifted out of the sign bit, zeros are 0 and NaNs are above infinity
+    const Bits magnitude = bits << 1;
+    const Bits infinity = SafeCopy<Bits>(std::numeric_limits<T>::infinity()) << 1;
+    const auto nan = SafeCopy<Bits>(std::numeric_limits<T>::quiet_NaN());
+    return magnitude > infinity ? nan : magnitude == 0 ? Bits{0} : bits;
+  } else {
+    return value;
+  }
+}
+
+/// The hash table of a value set of type `Type`.
+///
+/// Floating point values are held as the bits LookupKey() gives them.
+template <typename Type, typename Enable = void>
+struct LookupTable {
+  using type = typename HashTraits<Type>::MemoTableType;
+};
+
+template <typename Type>
+struct LookupTable<Type, enable_if_floating_point<Type>> {
+  using type = ::arrow::internal::ScalarMemoTable<decltype(LookupKey(
+      std::declval<typename Type::c_type>()))>;
+};
 
 /// Whether value sets of this type are sorted by `sort_indices` and searched by
 /// `search_sorted` in the order of the comparison kernels.
@@ -307,8 +348,9 @@ struct SetLookupState : public SetLookupStateBase {
         DCHECK_EQ(memo_index, memo_size);
         memo_index_to_value_index.push_back(index);
       };
-      RETURN_NOT_OK(lookup_table->GetOrInsert(
-          v, std::move(on_found), std::move(on_not_found), &unused_memo_index));
+      RETURN_NOT_OK(lookup_table->GetOrInsert(LookupKey(v), std::move(on_found),
+                                              std::move(on_not_found),
+                                              &unused_memo_index));
       ++index;
       return Status::OK();
     };
@@ -329,7 +371,7 @@ struct SetLookupState : public SetLookupStateBase {
     return VisitArraySpanInline<Type>(data, visit_valid, visit_null);
   }
 
-  using MemoTable = typename HashTraits<Type>::MemoTableType;
+  using MemoTable = typename LookupTable<Type>::type;
   std::optional<MemoTable> lookup_table;  // use optional for delayed initialization
   MemoryPool* memory_pool;
   // When there are duplicates in value_set, the MemoTable indices must
@@ -375,6 +417,16 @@ struct UnsignedIntType<8> {
   using Type = UInt64Type;
 };
 
+/// The type the values of a value set of type `Type` are looked up as.
+///
+/// Fixed-width values are looked up as unsigned integers of the same width, so that
+/// types of a width share code, except for floating point values: those that compare
+/// equal can differ in bits, which LookupKey() makes the same.
+template <typename Type>
+using LookupType =
+    std::conditional_t<std::is_floating_point_v<typename Type::c_type>, Type,
+                       typename UnsignedIntType<sizeof(typename Type::c_type)>::Type>;
+
 // Constructing the type requires a type parameter
 struct InitStateVisitor {
   KernelContext* ctx;
@@ -411,7 +463,7 @@ struct InitStateVisitor {
                   !std::is_same<Type, MonthDayNanoIntervalType>::value,
               Status>
   Visit(const Type&) {
-    return Init<typename UnsignedIntType<sizeof(typename Type::c_type)>::Type>();
+    return Init<LookupType<Type>>();
   }
 
   template <typename Type>
@@ -545,7 +597,7 @@ struct IndexInVisitor {
     VisitArraySpanInline<Type>(
         input,
         [&](T v) {
-          int32_t index = state.lookup_table->Get(v);
+          int32_t index = state.lookup_table->Get(LookupKey(v));
           if (index != -1) {
             bitmap_writer.Set();
 
@@ -606,8 +658,7 @@ struct IndexInVisitor {
                   !std::is_same<Type, MonthDayNanoIntervalType>::value,
               Status>
   Visit(const Type&) {
-    return ProcessIndexIn<
-        typename UnsignedIntType<sizeof(typename Type::c_type)>::Type>();
+    return ProcessIndexIn<LookupType<Type>>();
   }
 
   template <typename Type>
@@ -681,7 +732,7 @@ struct IsInVisitor {
     VisitArraySpanInline<Type>(
         input,
         [&](T v) {
-          if (state.lookup_table->Get(v) != -1) {  // true
+          if (state.lookup_table->Get(LookupKey(v)) != -1) {  // true
             writer_boolean.Set();
             writer_null.Set();
           } else if (state.null_matching_behavior == SetLookupOptions::INCONCLUSIVE &&
@@ -748,7 +799,7 @@ struct IsInVisitor {
                   !std::is_same<Type, MonthDayNanoIntervalType>::value,
               Status>
   Visit(const Type&) {
-    return ProcessIsIn<typename UnsignedIntType<sizeof(typename Type::c_type)>::Type>();
+    return ProcessIsIn<LookupType<Type>>();
   }
 
   template <typename Type>

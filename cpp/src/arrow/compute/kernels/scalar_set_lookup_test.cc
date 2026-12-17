@@ -16,10 +16,12 @@
 // under the License.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <iosfwd>
+#include <limits>
 #include <locale>
 #include <memory>
 #include <stdexcept>
@@ -36,6 +38,7 @@
 #include "arrow/compute/kernels/test_util_internal.h"
 #include "arrow/result.h"
 #include "arrow/status.h"
+#include "arrow/testing/builder.h"
 #include "arrow/testing/gtest_compat.h"
 #include "arrow/testing/gtest_util.h"
 #include "arrow/type.h"
@@ -303,6 +306,29 @@ TYPED_TEST(TestIsInKernelPrimitive, IsIn) {
 
   // Empty Arrays
   CheckIsIn(type, "[]", "[]", "[]");
+}
+
+template <typename Type>
+class TestIsInKernelFloatingPoint : public ::testing::Test {};
+
+TYPED_TEST_SUITE(TestIsInKernelFloatingPoint, RealArrowTypes);
+
+// GH-46183
+TYPED_TEST(TestIsInKernelFloatingPoint, EqualValuesWithDifferentBits) {
+  using CType = typename TypeParam::c_type;
+  auto type = TypeTraits<TypeParam>::type_singleton();
+
+  CheckIsIn(type, "[0.0, -0.0, 1.0]", "[0.0]", "[true, true, false]");
+  CheckIsIn(type, "[0.0, -0.0, 1.0]", "[-0.0]", "[true, true, false]");
+
+  const CType nan = std::numeric_limits<CType>::quiet_NaN();
+  const CType negative_nan = std::copysign(nan, CType(-1));
+  std::shared_ptr<Array> input, value_set;
+  ArrayFromVector<TypeParam>({nan, negative_nan, 1}, &input);
+  ArrayFromVector<TypeParam>({negative_nan}, &value_set);
+  ASSERT_OK(input->ValidateFull());
+  ASSERT_OK(value_set->ValidateFull());
+  CheckIsIn(input, value_set, "[true, true, false]");
 }
 
 TEST_F(TestIsInKernel, NullType) {
@@ -1271,6 +1297,28 @@ TYPED_TEST(TestIndexInKernelPrimitive, SkipNulls) {
                      /*value_set=*/"[1, 1, null, null, 3, 3]",
                      /*expected=*/"[null, 0, null, 4, 2]",
                      /*null_matching_behavior=*/SetLookupOptions::MATCH);
+}
+
+template <typename Type>
+class TestIndexInKernelFloatingPoint : public TestIndexInKernel {};
+
+TYPED_TEST_SUITE(TestIndexInKernelFloatingPoint, RealArrowTypes);
+
+// GH-46183
+TYPED_TEST(TestIndexInKernelFloatingPoint, EqualValuesWithDifferentBits) {
+  using CType = typename TypeParam::c_type;
+  auto type = TypeTraits<TypeParam>::type_singleton();
+
+  this->CheckIndexIn(type, "[0.0, -0.0, 1.0]", "[1.0, -0.0, 0.0]", "[1, 1, 0]");
+
+  const CType nan = std::numeric_limits<CType>::quiet_NaN();
+  const CType negative_nan = std::copysign(nan, CType(-1));
+  std::shared_ptr<Array> input, value_set;
+  ArrayFromVector<TypeParam>({nan, negative_nan, 1}, &input);
+  ArrayFromVector<TypeParam>({1, negative_nan, nan}, &value_set);
+  ASSERT_OK(input->ValidateFull());
+  ASSERT_OK(value_set->ValidateFull());
+  this->CheckIndexIn(input, value_set, "[1, 1, 0]");
 }
 
 TEST_F(TestIndexInKernel, NullType) {
